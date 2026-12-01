@@ -33,6 +33,7 @@ import NextCheckCard from '@/components/NextCheckCard';
 import { useTravelChecks } from '@/lib/useTravelChecks';
 import { normalizeTravelSettings, snapshotPackedAssignments, type AccommodationMode, type TravelTripSettings } from '@/lib/travelChecks';
 import { checklistNames, customChecklistFallback, localTripDate, removeWorkspaceTrip, tripCreationError } from '@/lib/tripCreation';
+import { beginWorkspaceWrite, createWorkspaceSync, finishWorkspaceWrite, receiveWorkspaceSnapshot, workspaceSyncErrorNotice, type WorkspaceSync } from '@/lib/workspaceSync';
 
 type ItemStatus = 'Owned' | 'Need to buy' | 'Purchased' | 'Packed';
 type Item = { quantity?:number; id:string; name:string; category:string; status:ItemStatus; assignee:string; weight:number; price:number; paidBy:string; comment:string; dueDate:string; receiptUrl:string; bagId?:string; bagLocation?:string };
@@ -84,6 +85,9 @@ export default function Home(){
  const minEndDate=newStart>minTripDate?newStart:minTripDate;
  const packingUid=user?.uid || (firebaseConfigured ? '' : 'local-owner');
  const workspaceReady=ready && !!user && !user.isAnonymous && workspaceUid===user.uid;
+ const workspaceSync=useRef<WorkspaceSync<Workspace>|null>(null);
+ const workspaceState=useRef({uid:workspaceUid,ready:workspaceReady,value:workspace});
+ workspaceState.current={uid:workspaceUid,ready:workspaceReady,value:workspace};
  const packingScope=workspaceReady && active && packingUid ? active.sharedChatId || packingUid + '_' + active.id : '';
  const packing=usePacking(packingScope,active?.id || '',active?.sharedChatId || '',packingUid,active?.members || [],active?.bags || []);
  const itemChecks=useTravelChecks(packingScope,active?.id || '',packingUid,packing,{...active,startDate:active?.startDate || '',endDate:active?.endDate || ''});
@@ -109,30 +113,42 @@ export default function Home(){
  },[router]);
  useEffect(()=>{
    setRemoteLoaded(false);setRemoteError(false);setReady(false);setWorkspaceUid('');
+   workspaceSync.current=null;
    if(!firebaseConfigured || !db || !user || user.isAnonymous)return;
    const accountUid=user.uid;
+   const sync=createWorkspaceSync<Workspace>(accountUid);
+   workspaceSync.current=sync;
    let cancelled=false;
-   const current=()=>!cancelled && auth?.currentUser?.uid===accountUid;
+   const current=()=>!cancelled && workspaceSync.current===sync && auth?.currentUser?.uid===accountUid;
    const ref=doc(db,'users',accountUid,'workspace','main');
    const unsubscribe=onSnapshot(ref,snap=>{
      if(!current())return;
      const data=snap.exists()?normalizeWorkspace(snap.data()):seed;
-     setWorkspace(data);setWorkspaceUid(accountUid);setRemoteLoaded(true);setReady(true);
-   },()=>{
+     const latest=workspaceState.current;
+     const next=receiveWorkspaceSnapshot(sync,data,snap.exists(),latest.ready&&latest.uid===accountUid?latest.value:undefined);
+     if(next===null)return;
+     setWorkspace(next);setWorkspaceUid(accountUid);setRemoteLoaded(true);setReady(true);
+   },failure=>{
      if(!current())return;
      let savedWorkspace=seed;
      try{const saved=localStorage.getItem(`motteku-workspace:${accountUid}`);if(saved){const parsed=normalizeWorkspace(JSON.parse(saved));if(Array.isArray(parsed.trips))savedWorkspace=parsed;}}catch{}
-     setWorkspace(savedWorkspace);setWorkspaceUid(accountUid);setRemoteError(true);setNotice('Firebase access was denied. Using local demo mode; publish firestore.rules in the matching Firebase project to restore cloud sync.');setRemoteLoaded(true);setReady(true);
+     setWorkspace(savedWorkspace);setWorkspaceUid(accountUid);setRemoteError(true);setNotice(workspaceSyncErrorNotice(failure));setRemoteLoaded(true);setReady(true);
    });
-   return ()=>{cancelled=true;unsubscribe();};
+   return ()=>{cancelled=true;if(workspaceSync.current===sync)workspaceSync.current=null;unsubscribe();};
  },[user?.uid]);
  useEffect(()=>{
    if(!workspaceReady||!firebaseConfigured||!db||!user||auth?.currentUser?.uid!==user.uid||!remoteLoaded)return;
    const accountUid=user.uid;
+   const sync=workspaceSync.current;
+   if(!sync||sync.uid!==accountUid)return;
    try{localStorage.setItem(`motteku-workspace:${accountUid}`,JSON.stringify(workspace));}catch{}
    if(remoteError)return;
+   const write=beginWorkspaceWrite(sync,workspace);
+   if(!write)return;
    const ref=doc(db,'users',accountUid,'workspace','main');
-   setDoc(ref,workspace,{merge:true}).catch(()=>{if(auth?.currentUser?.uid!==accountUid)return;setRemoteError(true);setNotice('Firebase access was denied. Using local demo mode; publish firestore.rules in the matching Firebase project to restore cloud sync.');});
+   const current=()=>workspaceSync.current===sync&&auth?.currentUser?.uid===accountUid;
+   const failed=(failure:unknown)=>{finishWorkspaceWrite(sync,write,false);if(!current())return;setRemoteError(true);setNotice(workspaceSyncErrorNotice(failure));};
+   try{void setDoc(ref,workspace,{merge:true}).then(()=>{finishWorkspaceWrite(sync,write,true);},failed);}catch(failure){failed(failure);}
  },[workspace,workspaceReady,user?.uid,remoteLoaded,remoteError]);
  const expenses=active?.expenses||[];
  const templateSelections:TemplateSelection[]=packing.loaded && packing.data ? packing.data.items.filter(i=>i.template).map(i=>({template:i.template!,...(i.customName?{customName:i.name}:{})})) : active?.pendingPacking || [];

@@ -6,6 +6,19 @@ import { db, firebaseConfigured } from './firebase';
 import { errorKey } from './messages';
 import { restorePackingData, type PackingBag, type PackingData, type PackingMember, type ItemAssignment, type TripItem } from './packing';
 
+const packingLoadTimeoutMessage = 'Packing is taking longer than expected. Check your connection or reload the page.';
+
+function packingLoadError(failure: unknown, fallback: string) {
+  const rawCode = failure && typeof failure === 'object' ? (failure as { code?: unknown }).code : '';
+  const rawMessage = failure && typeof failure === 'object' ? (failure as { message?: unknown }).message : '';
+  const code = typeof rawCode === 'string' ? rawCode.replace(/^firestore\//, '') : '';
+  if (code === 'permission-denied') return 'Could not load packing items. Check membership and Firestore rules.';
+  if (code === 'unauthenticated') return 'Your sign-in is not ready or has expired. Sign in again and retry.';
+  if (code === 'unavailable' || code === 'deadline-exceeded') return 'Could not load packing items. Check your connection and reload the page.';
+  if (code === 'internal' || (typeof rawMessage === 'string' && /FIRESTORE.*INTERNAL ASSERTION FAILED/.test(rawMessage))) return 'The connection needs to restart. Reload the page to try again.';
+  return errorKey(failure, fallback);
+}
+
 export function usePacking(scope: string, sourceTripId: string, roomId: string, uid: string, members: { id: string; name: string }[], bags: PackingBag[]) {
   const [data, setData] = useState<PackingData | null>(null);
   const [error, setError] = useState('');
@@ -45,7 +58,23 @@ export function usePacking(scope: string, sourceTripId: string, roomId: string, 
     const database = db;
     const parent = doc(database, 'packingTrips', scope);
     let failed = false;
-    const fail = () => { if (active()) { failed = true; setLoaded(false); setSyncState({ scope, uid, synced: false }); setError("Could not load packing items. Check membership and Firestore rules."); } };
+    let initialLoadTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearInitialLoadTimer = () => {
+      if (initialLoadTimer !== undefined) { clearTimeout(initialLoadTimer); initialLoadTimer = undefined; }
+    };
+    // A disconnected or failed SDK queue may never settle its first read or snapshots.
+    // Keep waiting for valid data, but replace the endless spinner with a recovery action.
+    initialLoadTimer = setTimeout(() => {
+      if (!active()) return;
+      initialLoadTimer = undefined;
+      setSyncState({ scope, uid, synced: false });
+      setError(current => current || packingLoadTimeoutMessage);
+    }, 20000);
+    const fail = (failure?: unknown) => {
+      if (!active()) return;
+      failed = true; clearInitialLoadTimer(); setLoaded(false); setSyncState({ scope, uid, synced: false });
+      setError(packingLoadError(failure, 'Could not load packing items. Reload the page to try again.'));
+    };
     void (async () => {
       try {
         const snapshot = await getDoc(parent);
@@ -71,11 +100,16 @@ export function usePacking(scope: string, sourceTripId: string, roomId: string, 
         const values: PackingData = { ...initial, members: [], items: [], assignments: [] };
         const publish = () => {
           if (!active()) return;
+          const ready = !failed && parentReady && membersReady && itemsReady && assignmentsReady;
+          if (ready) {
+            clearInitialLoadTimer();
+            setError(current => current === packingLoadTimeoutMessage ? '' : current);
+          }
           setData({ ...values });
           setDataScope(scope);
           setDataUid(uid);
-          setLoaded(parentReady && membersReady && itemsReady && assignmentsReady);
-          setSyncState({ scope, uid, synced: !failed && parentReady && membersReady && itemsReady && assignmentsReady && Object.values(confirmed).every(Boolean) });
+          setLoaded(ready);
+          setSyncState({ scope, uid, synced: ready && Object.values(confirmed).every(Boolean) });
         };
         unsubscribers.push(onSnapshot(parent, { includeMetadataChanges: true }, s => {
           if (!active()) return;
@@ -91,9 +125,9 @@ export function usePacking(scope: string, sourceTripId: string, roomId: string, 
           if (!active()) return;
           setRoomMembers(s.docs.map(d => ({ uid: d.id, name: String(d.data().name || d.id) })));
         }, fail));
-      } catch (e) { if (active()) { setSyncState({ scope, uid, synced: false }); setError(errorKey(e, 'Could not initialize packing items.')); } }
+      } catch (e) { if (active()) { failed = true; clearInitialLoadTimer(); setLoaded(false); setSyncState({ scope, uid, synced: false }); setError(packingLoadError(e, 'Could not initialize packing items.')); } }
     })();
-    return () => { cancelled = true; unsubscribers.forEach(unsubscribe => unsubscribe()); };
+    return () => { cancelled = true; clearInitialLoadTimer(); unsubscribers.forEach(unsubscribe => unsubscribe()); };
     // Roster and bags are refreshed explicitly, never overwrite another member's edits on render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scope, uid, cloud]);

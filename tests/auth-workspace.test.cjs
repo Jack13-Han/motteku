@@ -4,6 +4,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 
+const helperCache = new Map();
+function loadHelper(file) {
+  const absolute = path.resolve(__dirname, '..', file);
+  if (helperCache.has(absolute)) return helperCache.get(absolute);
+  const exports = {}; helperCache.set(absolute, exports);
+  const compiled = ts.transpileModule(fs.readFileSync(absolute, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  new Function('exports', 'require', compiled)(exports, name => name.startsWith('.') ? loadHelper(path.relative(path.resolve(__dirname, '..'), path.resolve(path.dirname(absolute), name + '.ts'))) : require(name));
+  return exports;
+}
+const syncHelpers = loadHelper('lib/workspaceSync.ts');
+
 // Run the actual page's auth/subscription/save effects with controlled Firebase I/O.
 const pageText = fs.readFileSync(path.join(__dirname, '../app/page.tsx'), 'utf8');
 const page = ts.createSourceFile('page.tsx', pageText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -42,6 +53,7 @@ function harness(config = {}) {
   const storage = new Map(Object.entries(config.storage || {}));
   const storageReads = [], storageWrites = [], writes = [], listeners = [], authListeners = [], routes = [];
   const slots = [], queue = [];
+  const workspaceSync = { current: null }, workspaceState = { current: null };
   let dirty = false, output, unmounted = false;
   const setter = key => value => {
     const next = typeof value === 'function' ? value(state[key]) : value;
@@ -50,6 +62,7 @@ function harness(config = {}) {
   const router = { replace: destination => routes.push(destination) };
   const base = {
     seed, auth, db: config.noDb ? null : {}, firebaseConfigured: config.configured !== false, router,
+    ...syncHelpers, workspaceSync, workspaceState,
     window: { location: { pathname: '/', search: '?trip=shared' } },
     normalizeWorkspace: value => value,
     localStorage: {
@@ -69,6 +82,10 @@ function harness(config = {}) {
       const result = deferred();
       writes.push({ ref, data: structuredClone(data), options, result });
       if (!config.deferWrites) result.resolve();
+      if (config.echoWrites) queueMicrotask(() => {
+        const listener = listeners.filter(listener => listener.active && listener.ref.path === ref.path).at(-1);
+        if (listener) { listener.next({ exists: () => true, data: () => structuredClone(data) }); render(); }
+      });
       return result.promise;
     },
     setUser: setter('user'), setWorkspace: setter('workspace'), setWorkspaceUid: setter('workspaceUid'),
@@ -83,6 +100,7 @@ function harness(config = {}) {
       const context = { ...base, ...state, active: state.workspace.trips.find(trip => trip.id === state.workspace.activeTripId) || state.workspace.trips[0] };
       context.packingUid = evaluate(initializer('packingUid'), context);
       context.workspaceReady = evaluate(initializer('workspaceReady'), context);
+      workspaceState.current = { uid: state.workspaceUid, ready: context.workspaceReady, value: state.workspace };
       output = { workspaceReady: context.workspaceReady, packingScope: evaluate(initializer('packingScope'), context) };
       effects.forEach((effect, index) => {
         const deps = evaluate(effect.deps, context), previous = slots[index];
@@ -107,7 +125,7 @@ function harness(config = {}) {
     state, auth, writes, listeners, routes, storage, storageReads, storageWrites, active, authenticate, emit, flush,
     get output() { return output; },
     completeEffects() { while (queue.length) queue.shift()(); render(); },
-    fail(uid) { active(uid).fail(new Error('permission-denied')); render(); },
+    fail(uid, failure = { code: 'permission-denied' }) { active(uid).fail(failure); render(); },
     edit(data) { setter('workspace')(data); render(); },
     unmount() { unmounted = true; for (const slot of slots) slot?.cleanup?.(); },
   };
@@ -127,6 +145,8 @@ test('signed-out and anonymous users are redirected without opening or writing a
 
 test('switching accounts cannot write or initialize packing from the previous account before the new load', () => {
   const h = harness(); h.authenticate(user('alice')); h.emit('alice', workspace('alice'));
+  assert.equal(h.writes.length, 0, 'Reading an existing workspace never writes it back');
+  h.edit(workspace('alice-edited', 'alice-trip'));
   assert.equal(h.writes.at(-1).ref.path, 'users/alice/workspace/main');
   const before = h.writes.length;
   h.authenticate(user('bob'), false);
@@ -135,8 +155,10 @@ test('switching accounts cannot write or initialize packing from the previous ac
   h.completeEffects();
   assert.equal(h.writes.length, before, 'Bob is not written until his own snapshot arrives');
   h.emit('bob', workspace('bob'));
+  assert.equal(h.writes.length, before, 'Bob snapshot is not a local edit');
+  h.edit(workspace('bob-edited', 'bob-trip'));
   const bobWrites = h.writes.filter(write => write.ref.path === 'users/bob/workspace/main');
-  assert.equal(bobWrites.length, 1); assert.equal(bobWrites[0].data.owner, 'bob');
+  assert.equal(bobWrites.length, 1); assert.equal(bobWrites[0].data.owner, 'bob-edited');
   assert.equal(h.output.packingScope, 'bob_bob-trip'); h.unmount();
 });
 
@@ -181,6 +203,7 @@ test('a missing new-account document cannot inherit the previous account workspa
 test('a delayed save failure from the previous account cannot mark the new account as failed', async () => {
   const h = harness({ deferWrites: true });
   h.authenticate(user('alice')); h.emit('alice', workspace('alice'));
+  h.edit(workspace('alice-edited', 'alice-trip'));
   const aliceWrite = h.writes.at(-1);
   h.authenticate(user('bob')); h.emit('bob', workspace('bob'));
   aliceWrite.result.reject(new Error('delayed old-account rejection'));
@@ -189,4 +212,108 @@ test('a delayed save failure from the previous account cannot mark the new accou
   assert.equal(h.state.workspace.owner, 'bob');
   for (const write of h.writes) if (write !== aliceWrite) write.result.resolve();
   await h.flush(); h.unmount();
+});
+
+test('repeated remote snapshots and reordered map fields never trigger a write', () => {
+  const h = harness(); h.authenticate(user('alice'));
+  const original = workspace('alice');
+  h.emit('alice', original);
+  for (let n = 0; n < 4; n++) h.emit('alice', structuredClone(original));
+  h.emit('alice', { owner: original.owner, history: [], trips: original.trips.map(trip => ({ name: trip.name, id: trip.id })), activeTripId: original.activeTripId });
+  assert.equal(h.writes.length, 0);
+  assert.equal(h.state.workspace.owner, 'alice');
+  assert.equal(h.output.workspaceReady, true); h.unmount();
+});
+
+test('workspace read and save transport failures are not mislabeled as Firestore Rules denials', async () => {
+  for (const [code, expected] of [['unavailable', /Check your connection/], ['internal', /connection needs to restart/], ['permission-denied', /access was denied/]]) {
+    const reader = harness(); reader.authenticate(user('alice')); reader.fail('alice', { code, message: 'private server details' });
+    assert.match(reader.state.notice, expected); assert.doesNotMatch(reader.state.notice, /private server details/);
+    if (code !== 'permission-denied') assert.doesNotMatch(reader.state.notice, /firestore\.rules|access was denied/);
+    assert.equal(reader.writes.length, 0); reader.unmount();
+    const writer = harness({ deferWrites: true }); writer.authenticate(user('alice')); writer.emit('alice', workspace('alice'));
+    writer.edit(workspace('alice-edited', 'alice-trip'));
+    writer.writes[0].result.reject({ code, message: 'private server details' }); await writer.flush();
+    assert.match(writer.state.notice, expected); assert.doesNotMatch(writer.state.notice, /private server details/); writer.unmount();
+  }
+});
+
+test('a local edit saves once and repeated SDK/server echoes settle without a write feedback loop', async () => {
+  const h = harness({ echoWrites: true }); h.authenticate(user('alice')); h.emit('alice', workspace('alice'));
+  h.edit(workspace('alice-edited', 'alice-trip'));
+  await h.flush();
+  assert.equal(h.writes.length, 1);
+  for (let n = 0; n < 4; n++) h.emit('alice', structuredClone(h.writes[0].data));
+  await h.flush();
+  assert.equal(h.writes.length, 1);
+  assert.equal(h.state.workspace.owner, 'alice-edited'); h.unmount();
+});
+
+test('a missing document initializes once and its own snapshot does not initialize it again', async () => {
+  const h = harness({ echoWrites: true }); h.authenticate(user('alice')); h.emit('alice', null);
+  await h.flush();
+  assert.equal(h.writes.length, 1);
+  assert.equal(h.writes[0].data.owner, 'starter');
+  assert.equal(h.output.workspaceReady, true); h.unmount();
+});
+
+test('an older pending own-write echo cannot roll back a newer local edit', async () => {
+  const h = harness({ deferWrites: true }); h.authenticate(user('alice')); h.emit('alice', workspace('alice'));
+  h.edit(workspace('first-edit', 'alice-trip'));
+  const first = h.writes[0];
+  h.edit(workspace('second-edit', 'alice-trip'));
+  const second = h.writes[1];
+  h.emit('alice', structuredClone(first.data));
+  assert.equal(h.state.workspace.owner, 'second-edit');
+  assert.equal(h.writes.length, 2);
+  first.result.resolve(); await h.flush();
+  h.emit('alice', structuredClone(first.data));
+  assert.equal(h.state.workspace.owner, 'second-edit');
+  h.emit('alice', structuredClone(second.data)); second.result.resolve(); await h.flush();
+  assert.equal(h.state.workspace.owner, 'second-edit');
+  assert.equal(h.writes.length, 2); h.unmount();
+});
+
+test('a local undo while a different value is pending is saved instead of being mistaken for unchanged data', async () => {
+  const h = harness({ deferWrites: true }); h.authenticate(user('alice'));
+  const original = workspace('alice'); h.emit('alice', original);
+  h.edit(workspace('temporary-edit', 'alice-trip'));
+  h.edit(structuredClone(original));
+  assert.equal(h.writes.length, 2);
+  assert.equal(h.writes[1].data.owner, 'alice');
+  h.emit('alice', structuredClone(h.writes[0].data));
+  assert.equal(h.state.workspace.owner, 'alice');
+  for (const write of h.writes) write.result.resolve(); await h.flush(); h.unmount();
+});
+
+test('reusing a previously received object for a local undo still saves after another value was committed', async () => {
+  const h = harness(); h.authenticate(user('alice'));
+  const original = workspace('alice'); h.emit('alice', original);
+  const received = h.state.workspace;
+  h.edit(workspace('committed edit', 'alice-trip')); await h.flush();
+  h.edit(received); await h.flush();
+  assert.equal(h.writes.length, 2);
+  assert.equal(h.writes[1].data.owner, 'alice'); h.unmount();
+});
+
+test('a late failure from an earlier session cannot poison a later session of the same account', async () => {
+  const h = harness({ deferWrites: true });
+  h.authenticate(user('alice')); h.emit('alice', workspace('alice'));
+  h.edit(workspace('alice-first-session', 'alice-trip')); const old = h.writes[0];
+  h.authenticate(user('bob')); h.emit('bob', workspace('bob'));
+  h.authenticate(user('alice')); h.emit('alice', workspace('alice-new-session', 'alice-trip'));
+  old.result.reject(new Error('old failure')); await h.flush();
+  assert.equal(h.state.workspace.owner, 'alice-new-session');
+  assert.equal(h.state.remoteError, false); assert.equal(h.state.notice, ''); h.unmount();
+});
+
+test('remote updates retain unrelated fields alongside a pending local edit', async () => {
+  const h = harness({ deferWrites: true }); h.authenticate(user('alice'));
+  const original = { ...workspace('alice'), sidebar: 'initial' }; h.emit('alice', original);
+  h.edit({ ...original, owner: 'local edit' });
+  h.emit('alice', { ...original, sidebar: 'remote preference' });
+  assert.equal(h.state.workspace.owner, 'local edit');
+  assert.equal(h.state.workspace.sidebar, 'remote preference');
+  assert.equal(h.writes.at(-1).data.sidebar, 'remote preference');
+  for (const write of h.writes) write.result.resolve(); await h.flush(); h.unmount();
 });

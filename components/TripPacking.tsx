@@ -144,7 +144,7 @@ export default function TripPacking({ tripId, tripType, packing, managed = false
       <div className="packing-banner-mountains" aria-hidden="true"><span className="packing-mountain far-left"/><span className="packing-mountain far-right"/><span className="packing-mountain middle"/><span className="packing-mountain fuji"/></div>
       <div className="packing-banner-doodle" aria-hidden="true"><Heart size={24}/><Plane size={28}/><span className="packing-banner-cat"><Cat size={62} strokeWidth={1.7}/></span></div>
     </div>
-    {error && <p className="notice" role="alert">{t(error)}</p>}
+    {error && <div className="notice" role="alert"><span>{t(error)}</span>{!loaded && <button className="soft-button" type="button" disabled={busy} onClick={() => window.location.reload()}>{t('Reload page')}</button>}</div>}
     {!loaded && !error && <p role="status">{t("Loading packing items…")}</p>}
     {busy && <p role="status">{t("Saving…")}</p>}
     {data && loaded && <>

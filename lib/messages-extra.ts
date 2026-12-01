@@ -1,4 +1,10 @@
 export const extraJa: Record<string, string> = {
+  'Could not connect to Firebase. Check your connection and reload the page.': 'Firebaseに接続できませんでした。接続を確認して、ページを再読み込みしてください。',
+  'Packing is taking longer than expected. Check your connection or reload the page.': '持ち物の読み込みに時間がかかっています。接続を確認するか、ページを再読み込みしてください。',
+  'Could not load packing items. Check your connection and reload the page.': '持ち物を読み込めませんでした。接続を確認して、ページを再読み込みしてください。',
+  'Could not load packing items. Reload the page to try again.': '持ち物を読み込めませんでした。ページを再読み込みして、もう一度お試しください。',
+  'The connection needs to restart. Reload the page to try again.': '接続を再開する必要があります。ページを再読み込みして、もう一度お試しください。',
+  'Reload page': 'ページを再読み込み',
   'unit.items': '個', 'unit.pairs': '足', 'unit.sheets': '枚', 'unit.sets': 'セット',
   Lantern: 'ランタン',
   'Custom item': '追加アイテム',

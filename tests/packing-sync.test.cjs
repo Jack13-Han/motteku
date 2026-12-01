@@ -16,10 +16,13 @@ const serverMetadata = { fromCache: false, hasPendingWrites: false };
 
 function harness(config = {}) {
   let props = { scope: 'one', sourceTripId: 'trip-one', roomId: '', uid: 'alice', members: [{ id: 'a', name: 'Me' }], bags: [], ...config.props };
-  let index = 0, dirty = false, unmounted = false, afterUnmount = 0, output;
+  let index = 0, dirty = false, unmounted = false, afterUnmount = 0, stateUpdates = 0, output;
   const slots = [], effects = [], listeners = [], reads = [], transactions = [];
+  let clock = 0, nextTimer = 0;
+  const timers = new Map(), timerCallbacks = [];
+  const setTimer = (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, at: clock + delay }); timerCallbacks.push(callback); return id; };
   const react = {
-    useState(initial) { const at = index++; if (!(at in slots)) slots[at] = typeof initial === 'function' ? initial() : initial; return [slots[at], value => { if (unmounted) { afterUnmount++; return; } slots[at] = typeof value === 'function' ? value(slots[at]) : value; dirty = true; }]; },
+    useState(initial) { const at = index++; if (!(at in slots)) slots[at] = typeof initial === 'function' ? initial() : initial; return [slots[at], value => { if (unmounted) { afterUnmount++; return; } stateUpdates++; slots[at] = typeof value === 'function' ? value(slots[at]) : value; dirty = true; }]; },
     useRef(initial) { const at = index++; if (!(at in slots)) slots[at] = { current: initial }; return slots[at]; },
     useEffect(effect, deps) { const at = index++, old = slots[at]; if (!old || deps.some((value, position) => !Object.is(value, old.deps[position]))) effects.push(() => { old?.cleanup?.(); slots[at] = { deps, cleanup: effect() }; }); },
   };
@@ -55,7 +58,7 @@ function harness(config = {}) {
     if (name === './packing') return { restorePackingData: value => value };
     throw new Error('Unexpected import: ' + name);
   }
-  vm.runInNewContext(source, { module: exported, exports: exported.exports, require: load, localStorage: { getItem: () => { if (config.localError) throw new Error('private local details'); return config.localValue || null; }, setItem() {} } }, { filename });
+  vm.runInNewContext(source, { module: exported, exports: exported.exports, require: load, setTimeout: setTimer, clearTimeout: id => timers.delete(id), localStorage: { getItem: () => { if (config.localError) throw new Error('private local details'); return config.localValue || null; }, setItem() {} } }, { filename });
   function runEffects() { while (effects.length) effects.shift()(); }
   function render(complete = true) { if (unmounted) return; let turns = 0; do { if (++turns > 30) throw new Error('Render loop'); dirty = false; index = 0; output = exported.exports.usePacking(props.scope, props.sourceTripId, props.roomId, props.uid, props.members, props.bags); if (complete) runEffects(); } while (dirty && complete); }
   async function flush() { for (let turn = 0; turn < 10; turn++) { await Promise.resolve(); render(); } }
@@ -64,6 +67,8 @@ function harness(config = {}) {
   render();
   return {
     listeners, reads, transactions, flush, emit, snapshot, active, get output() { return output; }, get afterUnmount() { return afterUnmount; },
+    timerCallbacks, get pendingTimers() { return timers.size; }, get stateUpdates() { return stateUpdates; },
+    advance(milliseconds) { clock += milliseconds; for (const [id, timer] of [...timers].sort((a, b) => a[1].at - b[1].at)) if (timer.at <= clock && timers.delete(id)) timer.callback(); render(); },
     setProps(next, complete = true) { props = { ...props, ...next }; render(complete); },
     completeEffects() { runEffects(); render(); },
     unmount() { unmounted = true; for (const slot of slots) slot?.cleanup?.(); },
@@ -107,7 +112,7 @@ test('a listener failure or deleted parent clears synced even after prior server
   const h = harness({ autoSnapshots: true }); await h.flush(); assert.equal(h.output.synced, true);
   h.active('items').fail(new Error('private server detail')); await h.flush();
   assert.equal(h.output.synced, false); assert.equal(h.output.loaded, false); assert.doesNotMatch(h.output.error, /private server detail/);
-  h.emit('members'); assert.equal(h.output.synced, false, 'Another live listener cannot conceal a failed source'); h.unmount();
+  h.emit('members'); assert.equal(h.output.synced, false, 'Another live listener cannot conceal a failed source'); assert.equal(h.output.loaded, false, 'A failed source cannot be made editable by another snapshot'); h.unmount();
   const removed = harness({ autoSnapshots: true }); await removed.flush(); removed.emit('parent', serverMetadata, null); assert.equal(removed.output.synced, false); assert.equal(removed.output.loaded, false); removed.unmount();
 });
 
@@ -134,4 +139,108 @@ test('local loaded data is synced without cloud listeners; missing identity, set
   for (const config of [{ cloud: false, localError: true }, { cloud: false, localValue: 'broken json' }, { props: { scope: '' } }, { props: { uid: '' } }, { noDb: true }]) {
     const h = harness(config); await h.flush(); assert.equal(h.output.synced, false); assert.equal(h.listeners.length, 0); assert.doesNotMatch(h.output.error, /private local details/); h.unmount();
   }
+});
+
+test('a stalled initial read exposes recovery without inventing data or writing a bootstrap, and may still recover', async () => {
+  const h = harness({ deferReads: true });
+  h.advance(19999); assert.equal(h.output.error, ''); assert.equal(h.output.loaded, false);
+  h.advance(1);
+  assert.match(h.output.error, /taking longer than expected/);
+  assert.equal(h.output.data, null); assert.equal(h.output.loaded, false); assert.equal(h.output.synced, false);
+  assert.equal(h.listeners.length, 0); assert.equal(h.transactions.length, 0); assert.equal(h.pendingTimers, 0);
+  h.reads[0].result.resolve({ exists: () => true }); await h.flush();
+  for (const kind of sourceNames) h.emit(kind);
+  assert.equal(h.output.loaded, true); assert.equal(h.output.synced, true); assert.equal(h.output.error, '');
+  assert.equal(h.transactions.length, 0);
+  h.unmount();
+});
+
+test('the watchdog waits for all four snapshots, and valid late recovery clears only its timeout notice', async () => {
+  const h = harness(); await h.flush();
+  for (const kind of sourceNames.slice(0, -1)) h.emit(kind);
+  h.advance(20000); assert.match(h.output.error, /taking longer than expected/); assert.equal(h.output.loaded, false); assert.equal(h.output.synced, false);
+  h.emit('itemAssignments');
+  assert.equal(h.output.error, ''); assert.equal(h.output.loaded, true); assert.equal(h.output.synced, true);
+  h.advance(60000); assert.equal(h.output.error, ''); assert.equal(h.pendingTimers, 0);
+  h.unmount();
+
+  const failed = harness(); await failed.flush();
+  for (const kind of sourceNames.slice(0, -1)) failed.emit(kind);
+  failed.advance(20000);
+  failed.active('items').fail({ code: 'permission-denied', message: 'private rule details' });
+  failed.emit('itemAssignments');
+  assert.match(failed.output.error, /membership and Firestore rules/);
+  assert.equal(failed.output.loaded, false); assert.equal(failed.output.synced, false);
+  assert.doesNotMatch(failed.output.error, /private rule details/); failed.unmount();
+});
+
+test('valid snapshots before the deadline cancel the watchdog, including usable cached data', async () => {
+  const h = harness({ autoSnapshots: true, initialMetadata: { fromCache: true, hasPendingWrites: false } }); await h.flush();
+  assert.equal(h.output.loaded, true); assert.equal(h.output.synced, false); assert.equal(h.pendingTimers, 0);
+  h.advance(60000); assert.equal(h.output.error, ''); h.unmount();
+});
+
+test('known transport failures, internal failures and permission failures have distinct safe notices and cancel the deadline', async () => {
+  for (const [code, expected] of [
+    ['unavailable', /Check your connection/], ['firestore/deadline-exceeded', /Check your connection/],
+    ['internal', /connection needs to restart/], ['permission-denied', /membership and Firestore rules/],
+    ['unauthenticated', /sign-in/],
+  ]) {
+    const h = harness({ deferReads: true });
+    h.reads[0].result.reject({ code, message: 'private failure details' }); await h.flush();
+    assert.match(h.output.error, expected); assert.doesNotMatch(h.output.error, /private failure details/);
+    assert.equal(h.output.loaded, false); assert.equal(h.output.synced, false); assert.equal(h.pendingTimers, 0);
+    const notice = h.output.error; h.advance(30000); assert.equal(h.output.error, notice); h.unmount();
+  }
+  const listener = harness(); await listener.flush();
+  listener.active('items').fail({ code: 'unavailable', message: 'private listener details' }); await listener.flush();
+  assert.match(listener.output.error, /Check your connection/); assert.doesNotMatch(listener.output.error, /membership|private listener/);
+  assert.equal(listener.pendingTimers, 0); listener.unmount();
+  const assertion = harness({ deferReads: true });
+  assertion.reads[0].result.reject({ message: 'FIRESTORE (11.10.0) INTERNAL ASSERTION FAILED: Unexpected state (ID: ca9)' }); await assertion.flush();
+  assert.match(assertion.output.error, /connection needs to restart/); assertion.unmount();
+});
+
+test('scope and account changes cancel old deadlines and stale queued timers cannot change the current load', async () => {
+  for (const change of [{ scope: 'two' }, { uid: 'bob' }]) {
+    const h = harness({ deferReads: true }), staleTimer = h.timerCallbacks[0];
+    h.advance(10000); h.setProps(change, false);
+    const beforeStaleTimer = h.stateUpdates;
+    staleTimer(); assert.equal(h.stateUpdates, beforeStaleTimer, 'Identity guard applies even before effect cleanup');
+    h.completeEffects(); assert.equal(h.pendingTimers, 1);
+    h.advance(10000); assert.equal(h.output.error, '', 'Old load deadline cannot shorten the new load');
+    h.advance(10000); assert.match(h.output.error, /taking longer than expected/);
+    h.unmount();
+  }
+});
+
+test('initial packing errors offer an explicit reload action without offering reload for a loaded form error', () => {
+  const componentSource = fs.readFileSync(path.join(__dirname, '../components/TripPacking.tsx'), 'utf8');
+  const component = ts.createSourceFile('TripPacking.tsx', componentSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let expression;
+  function visit(node) {
+    if (ts.isJsxExpression(node) && node.expression && ts.isBinaryExpression(node.expression)
+      && node.expression.left.getText(component) === 'error' && node.expression.getText(component).includes('role="alert"')) expression = node.expression;
+    ts.forEachChild(node, visit);
+  }
+  visit(component); assert.ok(expression, 'Actual packing error notice exists');
+  const compiled = ts.transpileModule('module.exports = ' + expression.getText(component), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+  function renderNotice(loaded, busy = false) {
+    const module = { exports: {} }, jsx = (type, props) => ({ type, props }); let reloads = 0;
+    new Function('module', 'exports', 'require', 'error', 'loaded', 'busy', 't', 'window', compiled)(module, module.exports, name => { assert.equal(name, 'react/jsx-runtime'); return { jsx, jsxs: jsx }; }, 'Connection stalled', loaded, busy, value => value, { location: { reload() { reloads++; } } });
+    return { tree: module.exports, reloads: () => reloads };
+  }
+  const initial = renderNotice(false), button = initial.tree.props.children[1];
+  assert.equal(initial.tree.props.role, 'alert'); assert.equal(button.type, 'button'); assert.equal(button.props.children, 'Reload page');
+  assert.equal(button.props.type, 'button'); assert.equal(button.props.disabled, false); assert.equal(initial.reloads(), 0);
+  button.props.onClick(); assert.equal(initial.reloads(), 1);
+  assert.equal(renderNotice(true).tree.props.children[1], false);
+  assert.equal(renderNotice(false, true).tree.props.children[1].props.disabled, true);
+});
+
+test('unmount cancels a pending deadline and rejects callbacks that were already queued', async () => {
+  const h = harness({ deferReads: true }), staleTimer = h.timerCallbacks[0];
+  h.unmount(); assert.equal(h.pendingTimers, 0);
+  staleTimer(); h.advance(20000); assert.equal(h.afterUnmount, 0);
+  h.reads[0].result.resolve({ exists: () => true }); await h.flush(); assert.equal(h.listeners.length, 0);
 });
